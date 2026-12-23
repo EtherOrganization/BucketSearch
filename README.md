@@ -1,6 +1,7 @@
 # BucketSearch
 
-BucketSearch finds the **first occurrence** of a `uint64_t` in a sorted array.
+BucketSearch finds the **first occurrence** of a signed (`int64_t`) or
+unsigned (`uint64_t`) key in a sorted array.
 Copy [`bucketsearch.h`](include/bucketsearch/bucketsearch.h) into a C99 or
 C++11 project. There is no separate library to build or link.
 
@@ -14,6 +15,8 @@ Build the table once and share it across readers while the data stays unchanged.
   returned index to locate a texture, sound or model in the archive.
 - **Telemetry and replay logs.** Find the first event at an exact timestamp,
   then scan forward while the timestamps match.
+- **Signed offsets.** Index events before and after a reference point, such
+  as sensor readings at negative and positive milliseconds from a trigger.
 - **Catalog lookups.** Match incoming product or device IDs against a fixed
   catalog. Use each matching row index to read the other columns.
 
@@ -24,8 +27,37 @@ show how the choice changes with the number of lookups per build.
 
 ## Try it
 
-Save this as `example.c` beside the header. Compile with
+Save either example as `example.c` beside the header. Compile with
 `cc -std=c99 -O3 example.c -o example` and run `./example`.
+
+### Signed offsets
+
+Use `bucketsearch_i64_*` directly on keys sorted from most negative to most
+positive. No converted array or sign-bit adjustment is needed. The full
+range from `INT64_MIN` through `INT64_MAX` is supported.
+
+```c
+#include "bucketsearch.h"
+
+int main(void) {
+    const int64_t offsets[] = {-80, -5, -5, 0, 12, 90};
+    const size_t n = sizeof offsets / sizeof offsets[0];
+    enum { k = 2, entries = (1 << k) + 1 };
+    size_t start[entries];
+
+    if (bucketsearch_i64_build_checked(offsets, n, k, start, entries) != 0)
+        return 1;
+
+    ptrdiff_t first = bucketsearch_i64_find_checked(offsets, n, k, start, entries, -5);
+    ptrdiff_t missing = bucketsearch_i64_find_checked(offsets, n, k, start, entries, -1);
+    return first == 1 && missing == -1 ? 0 : 1;
+}
+```
+
+The return value is an index. A key of `-1` is valid. A returned index of
+`-1` means the key was absent or the function detected an error.
+
+### Unsigned timestamps
 
 ```c
 #include "bucketsearch.h"
@@ -63,6 +95,10 @@ Tick 103 has offset 3, or `011` in binary. A lower-bound search in bucket
 `01` finds the first match at index 3. Tick 105 lands in the empty bucket.
 Using offsets keeps the same buckets when all timestamps shift by the same amount.
 
+Signed lookups use the same bucket layout. They compare keys in signed order
+and convert both operands to unsigned before subtracting the smallest key.
+This keeps even the largest possible distance representable.
+
 ## Choosing k
 
 `k` is the number of prefix bits, from 1 to 24. For a million well-spread
@@ -99,7 +135,32 @@ and may increase cache misses. Tune with your actual keys and queries.
   consecutive table entries. One extreme key put 999,999 of a million IDs
   in a single bucket. Binary search and a hash map both won in this case.
 
-## Lookup benchmarks
+## Signed lookup benchmarks
+
+The signed API searches the original array directly. For a million keys
+it avoids an extra 8,000,000-byte copy compared with storing both signed
+keys and their sign-bit-flipped equivalents.
+
+| Input | k | Native signed | Unsigned equivalent | Signed binary search | Signed hash map |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mixed signs | 16 | 25.06 ns | 25.16 ns | 89.82 ns | 33.39 ns |
+| Negative only | 16 | 25.09 ns | 25.80 ns | 90.20 ns | 34.19 ns |
+| Positive only | 16 | 25.04 ns | 24.68 ns | 89.98 ns | 31.52 ns |
+| Mixed signs | 19 | 18.09 ns | 17.78 ns | 89.27 ns | 31.75 ns |
+| Mixed signs with one extreme outlier | 16 | 101.42 ns | 102.62 ns | 90.22 ns | 33.03 ns |
+
+Each cell shows median time per lookup over 12 rounds with rotating method
+order, one million sorted keys and 500,000 queries per round. Half the
+queries hit. The rest missed by one unit. The unsigned comparison used
+the same keys and queries with the sign bit flipped before timing. Setup
+was excluded. Small differences can vary between runs.
+
+Both signed lookup functions passed 4,223,983 probes each against a signed
+lower-bound search. Tests included negative-only and mixed arrays, zero,
+duplicates, both 64-bit limits and every supported `k`. GCC C99, G++ C++11,
+32-bit MSVC and 64-bit MSVC with AddressSanitizer passed.
+
+## Unsigned lookup benchmarks
 
 These times isolate **lookup only** after each index was built. Each row
 uses one million keys, `k = 16`, 50% hits and random queries. Misses fall
@@ -121,7 +182,7 @@ search and 122.52 ns for C `bsearch`. A different query mix changes the result.
 
 ### What the tests covered
 
-- **Correctness.** Both APIs matched the reference on 7,981,604 queries
+- **Unsigned correctness.** Both unsigned lookup functions matched the reference on 7,981,604 queries
   each. A linear scan checked 1,522,340 queries. `std::lower_bound` checked
   another 6,459,264, including one million queries from eight readers
   sharing an immutable table. The stress suite checked 2,785 configurations
@@ -136,8 +197,9 @@ search and 122.52 ns for C `bsearch`. A different query mix changes the result.
   to stored keys. Another 23 spread misses across the numeric range.
   Each method checked its answers before timing.
 
-Timings are medians of seven rounds on Windows x64, AMD Ryzen 7 9700X,
-GCC 16.2 (`-std=c++11 -O3 -DNDEBUG`). The tests varied method order and
+All benchmarks ran on Windows x64, AMD Ryzen 7 9700X and GCC 16.2
+(`-std=c++11 -O3 -DNDEBUG`). Unsigned results are medians of seven rounds.
+The tests varied method order and
 excluded sorting, input generation and storage allocation for the bucket
 table. The batch test recorded elapsed time after 10,000, 100,000 and
 one million queries in each run. Binary search used `std::lower_bound`.
@@ -146,25 +208,38 @@ Results depend on hardware, compiler and workload.
 
 ## API and migration
 
+| Operation | Signed keys | Unsigned keys |
+| --- | --- | --- |
+| Required entries | `bucketsearch_i64_table_entries` | `bucketsearch_u64_table_entries` |
+| Build with capacity | `bucketsearch_i64_build_checked` | `bucketsearch_u64_build_checked` |
+| Find with capacity | `bucketsearch_i64_find_checked` | `bucketsearch_u64_find_checked` |
+| Build without capacity | `bucketsearch_i64_build` | `bucketsearch_u64_build` |
+| Find without capacity | `bucketsearch_i64_find` | `bucketsearch_u64_find` |
+
+Use the same key type for building and searching. Existing unsigned callers
+need no changes to use this release. If you previously flipped the sign bit,
+switch both calls to the signed functions and pass the original signed keys
+and queries. Rebuild the table when switching.
+
 - Supply nondecreasing keys and a separate writable table. For a runtime
-  `k`, call `bucketsearch_u64_table_entries(k)` before allocating. Zero
+  `k`, call the corresponding `table_entries(k)` helper before allocating. Zero
   means the size is unsupported. Use heap storage for large tables.
   Both checked calls take capacity in **entries**.
-- `bucketsearch_u64_build_checked` returns zero on success and leaves the
+- Both checked build functions return zero on success and leave the
   table untouched on failure. Errors are `-1` for a missing pointer, `-2`
   for an unsupported prefix size, `-3` for a short table, `-4` for excessive
   length and `-5` for unsorted keys. Empty arrays may use a null key pointer.
-- `bucketsearch_u64_find_checked` returns the first matching index or `-1`
+- Both checked lookup functions return the first matching index or `-1`
   for a miss or detected error. Keep the keys, length, prefix size and table
   unchanged between lookups. Rebuild after any change and synchronize
   updates with readers.
 - Building takes O(n + 2ᵏ) time. Lookup selects a bucket in constant time
   and runs a binary search within it. Worst-case lookup time is O(log n).
-- When upgrading, include `bucketsearch.h`, remove `bucket_search_u64.c`
+- When upgrading from the original two-file library, include
+  `bucketsearch.h`, remove `bucket_search_u64.c`
   from the build and **rebuild old tables**. Older tables used raw keys.
-  The original `bucketsearch_u64_build` and `bucketsearch_u64_find`
-  signatures remain available. Callers must ensure sufficient capacity
-  because those functions have no capacity argument.
+- The short forms of build and find for either type have no capacity
+  argument. Callers must ensure the table is large enough.
 
 ## License
 
